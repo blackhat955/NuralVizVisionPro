@@ -8,6 +8,9 @@
 
 /* Begin PBXBuildFile section */
 		4F9251A92F5809F600578B1D /* RealityKitContent in Frameworks */ = {isa = PBXBuildFile; productRef = 4F9251A82F5809F600578B1D /* RealityKitContent */; };
+		4F9252552F581A0300578B1D /* Metal.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 4F9252542F581A0300578B1D /* Metal.framework */; };
+		4F9252572F581A1F00578B1D /* MetalKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 4F9252562F581A1F00578B1D /* MetalKit.framework */; };
+		4F9252802F583A0000578B1D /* Accelerate.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 4F92527F2F583A0000578B1D /* Accelerate.framework */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -24,6 +27,9 @@
 		4F9251A32F5809F600578B1D /* NeuralLinkVisualizer.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = NeuralLinkVisualizer.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		4F9251A72F5809F600578B1D /* RealityKitContent */ = {isa = PBXFileReference; lastKnownFileType = wrapper; path = RealityKitContent; sourceTree = "<group>"; };
 		4F9251B52F5809F800578B1D /* NeuralLinkVisualizerTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = NeuralLinkVisualizerTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		4F9252542F581A0300578B1D /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = System/Library/Frameworks/Metal.framework; sourceTree = SDKROOT; };
+		4F9252562F581A1F00578B1D /* MetalKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = MetalKit.framework; path = System/Library/Frameworks/MetalKit.framework; sourceTree = SDKROOT; };
+		4F92527F2F583A0000578B1D /* Accelerate.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Accelerate.framework; path = System/Library/Frameworks/Accelerate.framework; sourceTree = SDKROOT; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -57,6 +63,9 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				4F9252572F581A1F00578B1D /* MetalKit.framework in Frameworks */,
+				4F9252552F581A0300578B1D /* Metal.framework in Frameworks */,
+				4F9252802F583A0000578B1D /* Accelerate.framework in Frameworks */,
 				4F9251A92F5809F600578B1D /* RealityKitContent in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -77,6 +86,7 @@
 				4F9251A52F5809F600578B1D /* NeuralLinkVisualizer */,
 				4F9251A62F5809F600578B1D /* Packages */,
 				4F9251B82F5809F800578B1D /* NeuralLinkVisualizerTests */,
+				4F9252532F581A0200578B1D /* Frameworks */,
 				4F9251A42F5809F600578B1D /* Products */,
 			);
 			sourceTree = "<group>";
@@ -96,6 +106,16 @@
 				4F9251A72F5809F600578B1D /* RealityKitContent */,
 			);
 			path = Packages;
+			sourceTree = "<group>";
+		};
+		4F9252532F581A0200578B1D /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				4F92527F2F583A0000578B1D /* Accelerate.framework */,
+				4F9252562F581A1F00578B1D /* MetalKit.framework */,
+				4F9252542F581A0300578B1D /* Metal.framework */,
+			);
+			name = Frameworks;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -252,7 +272,7 @@
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
 				SWIFT_EMIT_LOC_STRINGS = YES;
-				SWIFT_OBJC_BRIDGING_HEADER = "$(TARGET_NAME)/ShaderTypes.h";
+				SWIFT_OBJC_BRIDGING_HEADER = "$(TARGET_NAME)/NeuroViz/Bridge/NeuroViz-Bridging-Header.h";
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 7;
@@ -282,7 +302,7 @@
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
 				SWIFT_EMIT_LOC_STRINGS = YES;
-				SWIFT_OBJC_BRIDGING_HEADER = "$(TARGET_NAME)/ShaderTypes.h";
+				SWIFT_OBJC_BRIDGING_HEADER = "$(TARGET_NAME)/NeuroViz/Bridge/NeuroViz-Bridging-Header.h";
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 7;

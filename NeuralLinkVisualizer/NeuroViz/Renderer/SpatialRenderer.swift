@@ -10,15 +10,9 @@ import Metal
 import MetalKit
 import simd
 
-// The 256 byte aligned size of our uniform structure
-nonisolated let alignedUniformsSize = (MemoryLayout<Uniforms>.size + 0xFF) & -0x100
 nonisolated let alignedViewProjectionArraySize = (MemoryLayout<ViewProjectionArray>.size + 0xFF) & -0x100
 
 nonisolated let maxBuffersInFlight = 3
-
-enum RendererError: Error {
-    case badVertexDescriptor
-}
 
 extension MTLDevice {
     nonisolated var supportsMSAA: Bool {
@@ -54,8 +48,14 @@ final class RendererTaskExecutor: TaskExecutor {
     static var shared: RendererTaskExecutor = RendererTaskExecutor()
 }
 
+/**
+ * This is the main class that bridges the Swift world with the C++ Metal renderer.
+ * It sets up the rendering environment, manages the render loop, and passes data
+ * to the C++ side.
+ */
 actor Renderer {
 
+    // Metal objects for rendering
     let device: MTLDevice
     let commandQueue: MTLCommandQueue
     #if !targetEnvironment(simulator)
@@ -63,30 +63,38 @@ actor Renderer {
     let commandQueueResidencySet: MTLResidencySet
     #endif
 
-    let dynamicUniformBuffer: MTLBuffer
-    let pipelineState: MTLRenderPipelineState
+    // Handles depth testing to make sure objects appear in the correct order
     let depthState: MTLDepthStencilState
-    let colorMap: MTLTexture
-
+    // Used to synchronize the CPU and GPU
     let endFrameEvent: MTLSharedEvent
     var committedFrameIndex: UInt64 = 0
 
-    var uniformBufferOffset = 0
-
-    var uniformBufferIndex = 0
-
-    var uniforms: UnsafeMutablePointer<Uniforms>
-
+    // Manages rendering targets for each drawable
     var perDrawableTarget = [LayerRenderer.Drawable.Target: DrawableTarget]()
 
-    var rotation: Float = 0
-
-    var mesh: MTKMesh
-
+    // Provides head tracking data from ARKit
     let worldTracking: WorldTrackingProvider
     let layerRenderer: LayerRenderer
     let appModel: AppModel
 
+    // The bridge to the C++ NeuroViz rendering code
+    let bridge: NeuroVizBridge
+
+    // --- State tracking to detect changes --- 
+    var lastArchitecture: NVArchitectureType = .MLP
+    var lastTraining: Bool = false
+    var lastVizMode: NVVisualizationMode = .all
+    var lastColorScheme: NVColorScheme = .fire
+    var startTime: TimeInterval = 0
+    var lastFrameTime: TimeInterval = 0
+
+    /**
+     * Initializes the renderer.
+     *
+     * - Parameters:
+     *   - layerRenderer: The layer renderer provided by CompositorServices.
+     *   - appModel: The shared application state.
+     */
     init(_ layerRenderer: LayerRenderer, appModel: AppModel) {
         self.layerRenderer = layerRenderer
         self.device = layerRenderer.device
@@ -97,57 +105,23 @@ actor Renderer {
 
         #if !targetEnvironment(simulator)
         let residencySetDesc = MTLResidencySetDescriptor()
-        residencySetDesc.initialCapacity = 3 // color + depth + view projection buffer
+        residencySetDesc.initialCapacity = 3
         self.residencySets = (0...maxBuffersInFlight).map { _ in try! device.makeResidencySet(descriptor: residencySetDesc) }
         #endif
 
         self.endFrameEvent = device.makeSharedEvent()!
-        // Start the signal value + committed frames index at
-        // max buffers in flight to avoid negative values
         self.endFrameEvent.signaledValue = UInt64(maxBuffersInFlight)
         committedFrameIndex = UInt64(maxBuffersInFlight)
 
-        let uniformBufferSize = alignedUniformsSize * maxBuffersInFlight
-
-        self.dynamicUniformBuffer = self.device.makeBuffer(length: uniformBufferSize,
-                                                           options: [MTLResourceOptions.storageModeShared])!
-
-        self.dynamicUniformBuffer.label = "UniformBuffer"
-
-        uniforms = UnsafeMutableRawPointer(dynamicUniformBuffer.contents()).bindMemory(to: Uniforms.self, capacity: 1)
-
-        let mtlVertexDescriptor = Self.buildMetalVertexDescriptor()
-
-        do {
-            pipelineState = try Self.buildRenderPipeline(device: device,
-                                                         layerRenderer: layerRenderer,
-                                                         mtlVertexDescriptor: mtlVertexDescriptor)
-        } catch {
-            fatalError("Unable to compile render pipeline state.  Error info: \(error)")
-        }
-
         self.depthState = Self.buildDepthStencilState(device: device)
 
-        do {
-            mesh = try Self.buildMesh(device: device, mtlVertexDescriptor: mtlVertexDescriptor)
-        } catch {
-            fatalError("Unable to build MetalKit Mesh. Error info: \(error)")
-        }
-
-        do {
-            colorMap = try Self.loadTexture(device: device, textureName: "ColorMap")
-        } catch {
-            fatalError("Unable to load texture. Error info: \(error)")
-        }
+        // Create the C++ bridge
+        self.bridge = NeuroVizBridge(device: device)
 
         #if !targetEnvironment(simulator)
-        // Add all persistent resources to the command queue residency set,
-        // must be done after loading all resources.
-        residencySetDesc.initialCapacity = mesh.vertexBuffers.count + mesh.submeshes.count + 2 // color map + uniforms buffer
-        let residencySet = try! self.device.makeResidencySet(descriptor: residencySetDesc)
-        residencySet.addAllocations(mesh.vertexBuffers.map { $0.buffer })
-        residencySet.addAllocations(mesh.submeshes.map { $0.indexBuffer.buffer })
-        residencySet.addAllocations([colorMap, dynamicUniformBuffer])
+        let cqResDesc = MTLResidencySetDescriptor()
+        cqResDesc.initialCapacity = 2
+        let residencySet = try! self.device.makeResidencySet(descriptor: cqResDesc)
         residencySet.commit()
         commandQueueResidencySet = residencySet
         commandQueue.addResidencySet(residencySet)
@@ -173,56 +147,6 @@ actor Renderer {
         }
     }
 
-    static func buildMetalVertexDescriptor() -> MTLVertexDescriptor {
-        // Create a Metal vertex descriptor specifying how vertices will by laid out for input into our render
-        //   pipeline and how we'll layout our Model IO vertices
-
-        let mtlVertexDescriptor = MTLVertexDescriptor()
-
-        mtlVertexDescriptor.attributes[VertexAttribute.position.rawValue].format = MTLVertexFormat.float3
-        mtlVertexDescriptor.attributes[VertexAttribute.position.rawValue].offset = 0
-        mtlVertexDescriptor.attributes[VertexAttribute.position.rawValue].bufferIndex = BufferIndex.meshPositions.rawValue
-
-        mtlVertexDescriptor.attributes[VertexAttribute.texcoord.rawValue].format = MTLVertexFormat.float2
-        mtlVertexDescriptor.attributes[VertexAttribute.texcoord.rawValue].offset = 0
-        mtlVertexDescriptor.attributes[VertexAttribute.texcoord.rawValue].bufferIndex = BufferIndex.meshGenerics.rawValue
-
-        mtlVertexDescriptor.layouts[BufferIndex.meshPositions.rawValue].stride = 12
-        mtlVertexDescriptor.layouts[BufferIndex.meshPositions.rawValue].stepRate = 1
-        mtlVertexDescriptor.layouts[BufferIndex.meshPositions.rawValue].stepFunction = MTLVertexStepFunction.perVertex
-
-        mtlVertexDescriptor.layouts[BufferIndex.meshGenerics.rawValue].stride = 8
-        mtlVertexDescriptor.layouts[BufferIndex.meshGenerics.rawValue].stepRate = 1
-        mtlVertexDescriptor.layouts[BufferIndex.meshGenerics.rawValue].stepFunction = MTLVertexStepFunction.perVertex
-
-        return mtlVertexDescriptor
-    }
-
-    static func buildRenderPipeline(device: MTLDevice,
-                                    layerRenderer: LayerRenderer,
-                                    mtlVertexDescriptor: MTLVertexDescriptor) throws -> MTLRenderPipelineState {
-        /// Build a render state pipeline object
-
-        let library = device.makeDefaultLibrary()
-
-        let vertexFunction = library?.makeFunction(name: "vertexShader")
-        let fragmentFunction = library?.makeFunction(name: "fragmentShader")
-
-        let pipelineDescriptor = MTLRenderPipelineDescriptor()
-        pipelineDescriptor.label = "RenderPipeline"
-        pipelineDescriptor.vertexFunction = vertexFunction
-        pipelineDescriptor.fragmentFunction = fragmentFunction
-        pipelineDescriptor.vertexDescriptor = mtlVertexDescriptor
-        pipelineDescriptor.rasterSampleCount = device.rasterSampleCount
-
-        pipelineDescriptor.colorAttachments[0].pixelFormat = layerRenderer.configuration.colorFormat
-        pipelineDescriptor.depthAttachmentPixelFormat = layerRenderer.configuration.depthFormat
-
-        pipelineDescriptor.maxVertexAmplificationCount = layerRenderer.properties.viewCount
-
-        return try device.makeRenderPipelineState(descriptor: pipelineDescriptor)
-    }
-
     static func buildDepthStencilState(device: MTLDevice) -> MTLDepthStencilState {
         let depthStateDescriptor = MTLDepthStencilDescriptor()
         depthStateDescriptor.depthCompareFunction = MTLCompareFunction.greater
@@ -230,85 +154,66 @@ actor Renderer {
         return device.makeDepthStencilState(descriptor: depthStateDescriptor)!
     }
 
-    static func buildMesh(device: MTLDevice,
-                          mtlVertexDescriptor: MTLVertexDescriptor) throws -> MTKMesh {
-        /// Create and condition mesh data to feed into a pipeline using the given vertex descriptor
-
-        let metalAllocator = MTKMeshBufferAllocator(device: device)
-
-        let mdlMesh = MDLMesh.newBox(withDimensions: SIMD3<Float>(4, 4, 4),
-                                     segments: SIMD3<UInt32>(2, 2, 2),
-                                     geometryType: MDLGeometryType.triangles,
-                                     inwardNormals: false,
-                                     allocator: metalAllocator)
-
-        let mdlVertexDescriptor = MTKModelIOVertexDescriptorFromMetal(mtlVertexDescriptor)
-
-        guard let attributes = mdlVertexDescriptor.attributes as? [MDLVertexAttribute] else {
-            throw RendererError.badVertexDescriptor
+    private func syncAppState() async {
+        // Read AppState properties from the MainActor
+        let arch: NVArchitectureType
+        let selectedArch = await appModel.selectedArchitecture
+        switch selectedArch {
+        case .mlp: arch = .MLP
+        case .cnn: arch = .CNN
+        case .autoencoder: arch = .autoencoder
+        case .transformer: arch = .transformer
         }
-        attributes[VertexAttribute.position.rawValue].name = MDLVertexAttributePosition
-        attributes[VertexAttribute.texcoord.rawValue].name = MDLVertexAttributeTextureCoordinate
 
-        mdlMesh.vertexDescriptor = mdlVertexDescriptor
+        let vizMode: NVVisualizationMode
+        let selectedVizMode = await appModel.visualizationMode
+        switch selectedVizMode {
+        case .activations: vizMode = .activations
+        case .gradients: vizMode = .gradients
+        case .weights: vizMode = .weights
+        case .all: vizMode = .all
+        }
 
-        return try MTKMesh(mesh: mdlMesh, device: device)
-    }
+        let colorScheme: NVColorScheme
+        let selectedColorScheme = await appModel.colorScheme
+        switch selectedColorScheme {
+        case .fire: colorScheme = .fire
+        case .ocean: colorScheme = .ocean
+        case .matrix: colorScheme = .matrix
+        case .synthwave: colorScheme = .synthwave
+        }
 
-    static func loadTexture(device: MTLDevice,
-                            textureName: String) throws -> MTLTexture {
-        /// Load texture data with optimal parameters for sampling
+        let isTraining = await appModel.isTraining
 
-        let textureLoader = MTKTextureLoader(device: device)
-
-        let textureLoaderOptions = [
-            MTKTextureLoader.Option.textureUsage: NSNumber(value: MTLTextureUsage.shaderRead.rawValue),
-            MTKTextureLoader.Option.textureStorageMode: NSNumber(value: MTLStorageMode.`private`.rawValue)
-        ]
-
-        return try textureLoader.newTexture(name: textureName,
-                                            scaleFactor: 1.0,
-                                            bundle: nil,
-                                            options: textureLoaderOptions)
+        if arch != lastArchitecture {
+            bridge.setArchitecture(arch)
+            lastArchitecture = arch
+        }
+        if isTraining != lastTraining {
+            bridge.setTraining(isTraining)
+            lastTraining = isTraining
+        }
+        if vizMode != lastVizMode {
+            bridge.setVisualizationMode(vizMode)
+            lastVizMode = vizMode
+        }
+        if colorScheme != lastColorScheme {
+            bridge.setColorScheme(colorScheme)
+            lastColorScheme = colorScheme
+        }
     }
 
     private func updateDynamicBufferState(frameIndex: UInt64) {
-        /// Update the state of our uniform buffers before rendering
-
-        uniformBufferIndex = (uniformBufferIndex + 1) % maxBuffersInFlight
-
-        uniformBufferOffset = alignedUniformsSize * uniformBufferIndex
-
-        uniforms = UnsafeMutableRawPointer(dynamicUniformBuffer.contents() + uniformBufferOffset).bindMemory(to: Uniforms.self, capacity: 1)
-
-        /// Reset resources used in previous frame
-
         #if !targetEnvironment(simulator)
-        residencySets[uniformBufferIndex].removeAllAllocations()
-        residencySets[uniformBufferIndex].commit()
+        let bufferIndex = Int(frameIndex % UInt64(maxBuffersInFlight))
+        residencySets[bufferIndex].removeAllAllocations()
+        residencySets[bufferIndex].commit()
         #endif
-
-        /// Remove all per drawable target resources that are older than 90 frames
 
         perDrawableTarget = perDrawableTarget.filter { $0.value.lastUsedFrameIndex + 90 > frameIndex }
     }
 
-    private func updateGameState() {
-        /// Update any game state before rendering
-
-        let rotationAxis = SIMD3<Float>(1, 1, 0)
-        let modelRotationMatrix = matrix4x4_rotation(radians: rotation, axis: rotationAxis)
-        let modelTranslationMatrix = matrix4x4_translation(0.0, 0.0, -8.0)
-        let modelMatrix = modelTranslationMatrix * modelRotationMatrix
-
-        self.uniforms[0].modelMatrix = modelMatrix
-
-        rotation += 0.01
-    }
-
-    func renderFrame() {
-        /// Per frame updates hare
-
+    func renderFrame() async {
         guard let frame = layerRenderer.queryNextFrame() else { return }
 
         guard self.endFrameEvent.wait(untilSignaledValue: committedFrameIndex - UInt64(maxBuffersInFlight), timeoutMS: 10000) else {
@@ -317,11 +222,10 @@ actor Renderer {
 
         frame.startUpdate()
 
-        // Perform frame independent work
-
         self.updateDynamicBufferState(frameIndex: frame.frameIndex)
 
-        self.updateGameState()
+        // Sync AppState to bridge
+        await syncAppState()
 
         frame.endUpdate()
 
@@ -333,7 +237,8 @@ actor Renderer {
         }
 
         #if !targetEnvironment(simulator)
-        commandBuffer.useResidencySet(self.residencySets[uniformBufferIndex])
+        let bufferIndex = Int(frame.frameIndex % UInt64(maxBuffersInFlight))
+        commandBuffer.useResidencySet(self.residencySets[bufferIndex])
         #endif
 
         let drawables = frame.queryDrawables()
@@ -352,6 +257,14 @@ actor Renderer {
         commandBuffer.commit()
 
         frame.endSubmission()
+
+        // Pull training metrics back to AppState
+        if lastTraining {
+            let metrics = bridge.getTrainingMetrics()
+            Task { @MainActor in
+                appModel.updateMetrics(loss: metrics.loss, accuracy: metrics.accuracy, epoch: Int(metrics.epoch))
+            }
+        }
     }
 
     func render(drawable: LayerRenderer.Drawable, commandBuffer: MTLCommandBuffer, frameIndex: UInt64) {
@@ -365,8 +278,8 @@ actor Renderer {
         }
         let drawableTarget = perDrawableTarget[drawable.target]!
 
+        let uniformBufferIndex = Int(frameIndex % UInt64(maxBuffersInFlight))
         drawableTarget.updateBufferState(uniformBufferIndex: uniformBufferIndex, frameIndex: frameIndex)
-
         drawableTarget.updateViewProjectionArray(drawable: drawable)
 
         let renderPassDescriptor = MTLRenderPassDescriptor()
@@ -401,7 +314,8 @@ actor Renderer {
         }
 
         #if !targetEnvironment(simulator)
-        let residencySet = self.residencySets[uniformBufferIndex]
+        let bufferIndex = Int(frameIndex % UInt64(maxBuffersInFlight))
+        let residencySet = self.residencySets[bufferIndex]
         residencySet.addAllocations([
             drawable.colorTextures[0],
             drawable.depthTextures[0],
@@ -410,25 +324,14 @@ actor Renderer {
         residencySet.commit()
         #endif
 
-        /// Final pass rendering code here
         guard let renderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
             fatalError("Failed to create render encoder")
         }
 
-        renderEncoder.label = "Primary Render Encoder"
+        renderEncoder.label = "NeuroViz Render Encoder"
 
-        renderEncoder.pushDebugGroup("Draw Box")
-
-        renderEncoder.setCullMode(.back)
-
-        renderEncoder.setFrontFacing(.counterClockwise)
-
-        renderEncoder.setRenderPipelineState(pipelineState)
-
-        renderEncoder.setDepthStencilState(depthState)
-
+        // Set viewports and vertex amplification
         let viewports = drawable.views.map { $0.textureMap.viewport }
-
         renderEncoder.setViewports(viewports)
 
         if drawable.views.count > 1 {
@@ -439,39 +342,37 @@ actor Renderer {
             renderEncoder.setVertexAmplificationCount(viewports.count, viewMappings: &viewMappings)
         }
 
-        renderEncoder.setVertexBuffer(dynamicUniformBuffer, offset: uniformBufferOffset, index: BufferIndex.uniforms.rawValue)
+        // Compute timing
+        if startTime == 0 { startTime = time }
+        let totalTime = Float(time - startTime)
+        let deltaTime = lastFrameTime > 0 ? Float(time - lastFrameTime) : Float(1.0 / 90.0)
+        lastFrameTime = time
 
-        renderEncoder.setVertexBuffer(drawableTarget.viewProjectionBuffer, offset: drawableTarget.viewProjectionBufferOffset, index: BufferIndex.viewProjection.rawValue)
+        // Extract view-projection matrices for the bridge
+        var viewProjections: (matrix_float4x4, matrix_float4x4) = (
+            drawableTarget.viewProjectionArray[0].viewProjectionMatrix.0,
+            drawable.views.count > 1
+                ? drawableTarget.viewProjectionArray[0].viewProjectionMatrix.1
+                : drawableTarget.viewProjectionArray[0].viewProjectionMatrix.0
+        )
 
-        for (index, element) in mesh.vertexDescriptor.layouts.enumerated() {
-            guard let layout = element as? MDLVertexBufferLayout else {
-                return
-            }
-
-            if layout.stride != 0 {
-                let buffer = mesh.vertexBuffers[index]
-                renderEncoder.setVertexBuffer(buffer.buffer, offset: buffer.offset, index: index)
+        // Call bridge to render neural network
+        withUnsafePointer(to: &viewProjections) { ptr in
+            ptr.withMemoryRebound(to: matrix_float4x4.self, capacity: 2) { vpPtr in
+                bridge.render(with: renderEncoder,
+                             viewProjections: vpPtr,
+                             viewCount: UInt32(drawable.views.count),
+                             deltaTime: deltaTime,
+                             totalTime: totalTime)
             }
         }
-
-        renderEncoder.setFragmentTexture(colorMap, index: TextureIndex.color.rawValue)
-
-        for submesh in mesh.submeshes {
-            renderEncoder.drawIndexedPrimitives(type: submesh.primitiveType,
-                                                indexCount: submesh.indexCount,
-                                                indexType: submesh.indexType,
-                                                indexBuffer: submesh.indexBuffer.buffer,
-                                                indexBufferOffset: submesh.indexBuffer.offset)
-        }
-
-        renderEncoder.popDebugGroup()
 
         renderEncoder.endEncoding()
 
         drawable.encodePresent(commandBuffer: commandBuffer)
     }
 
-    func renderLoop() {
+    func renderLoop() async {
         while true {
             if layerRenderer.state == .invalidated {
                 print("Layer is invalidated")
@@ -491,9 +392,7 @@ actor Renderer {
                         appModel.immersiveSpaceState = .open
                     }
                 }
-                autoreleasepool {
-                    self.renderFrame()
-                }
+                await self.renderFrame()
             }
         }
     }
@@ -572,24 +471,4 @@ extension Renderer.DrawableTarget {
             viewProjectionArray[0].viewProjectionMatrix.1 = viewProjection(forViewIndex: 1)
         }
     }
-}
-
-// Generic matrix math utility functions
-nonisolated func matrix4x4_rotation(radians: Float, axis: SIMD3<Float>) -> matrix_float4x4 {
-    let unitAxis = normalize(axis)
-    let ct = cosf(radians)
-    let st = sinf(radians)
-    let ci = 1 - ct
-    let x = unitAxis.x, y = unitAxis.y, z = unitAxis.z
-    return .init(columns: (vector_float4(    ct + x * x * ci, y * x * ci + z * st, z * x * ci - y * st, 0),
-                           vector_float4(x * y * ci - z * st, ct + y * y * ci, z * y * ci + x * st, 0),
-                           vector_float4(x * z * ci + y * st, y * z * ci - x * st, ct + z * z * ci, 0),
-                           vector_float4(                  0, 0, 0, 1)))
-}
-
-nonisolated func matrix4x4_translation(_ translationX: Float, _ translationY: Float, _ translationZ: Float) -> matrix_float4x4 {
-    return .init(columns: (vector_float4(1, 0, 0, 0),
-                           vector_float4(0, 1, 0, 0),
-                           vector_float4(0, 0, 1, 0),
-                           vector_float4(translationX, translationY, translationZ, 1)))
 }
