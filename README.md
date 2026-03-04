@@ -1,4 +1,4 @@
-# 🧠 NEUROVIZ — visionOS Neural Network Training Visualizer
+# NEUROVIZ — visionOS Neural Network Training Visualizer
 
 Real-time 3D visualization of neural networks during training on Apple Vision Pro.
 
